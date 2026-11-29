@@ -10,9 +10,9 @@ import json
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
+from shapely.geometry import Polygon
 
 from map_data import GREEN, HOME, STREETS, WATER, atomic_write
-from relief_mesh import outline
 
 
 PARTS = {0: "Land and base", STREETS: "Streets", WATER: "Water", GREEN: "Green spaces", HOME: "Home"}
@@ -21,7 +21,7 @@ OSM_CREDIT = "© OpenStreetMap contributors (https://www.openstreetmap.org/copyr
 ELEVATION_CREDIT = "Mapzen Terrain Tiles (https://registry.opendata.aws/terrain-tiles/)"
 
 
-def write_3mf(path, title, frame, meshes, points, heights, colors):
+def write_3mf(path, title, frame, meshes, points, heights, colors, boundary_credit=None):
     content_types = '''<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -32,10 +32,14 @@ def write_3mf(path, title, frame, meshes, points, heights, colors):
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
 </Relationships>'''
+    description = f"{OSM_CREDIT}. Elevation from {ELEVATION_CREDIT}."
+    if boundary_credit:
+        name, url = boundary_credit
+        description += f" Municipal boundary from {name} ({url})."
     header = f'''<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
   <metadata name="Title">{escape(title)}</metadata>
-  <metadata name="Description">{OSM_CREDIT}. Elevation from {ELEVATION_CREDIT}.</metadata>
+  <metadata name="Description">{escape(description)}</metadata>
   <resources><basematerials id="1">
 '''
     categories = [part for part in PARTS if part in meshes]
@@ -92,7 +96,7 @@ def write_3mf(path, title, frame, meshes, points, heights, colors):
 
 def write_preview(path, frame, points, cells, heights, colors):
     scale = 1200 / max(frame.width, frame.depth)
-    size = (round(frame.width * scale), round(frame.depth * scale))
+    size = (max(2, round(frame.width * scale)), max(2, round(frame.depth * scale)))
     labels, terrain = Image.new("L", size, 255), Image.new("F", size)
     fill_label, fill_height = ImageDraw.Draw(labels), ImageDraw.Draw(terrain)
     for corners, category in cells:
@@ -116,12 +120,18 @@ def write_preview(path, frame, points, cells, heights, colors):
     Image.fromarray(rgba).save(path)
 
 
-def write_picker(path, image, title, frame, shape, height, meshes, colors, args):
+def write_picker(path, image, title, frame, footprint, height, meshes, colors, args, boundary_credit=None):
     legend = "".join(f'<li><span style="--swatch:{colors[c]}"></span>{PARTS[c]}</li>' for c in PARTS if c in meshes)
+    polygons = (footprint,) if isinstance(footprint, Polygon) else footprint.geoms
+    rings = [[list(ring.coords) for ring in (polygon.exterior, *polygon.interiors)] for polygon in polygons]
     geometry = json.dumps({"lat": frame.latitude, "lon": frame.longitude, "latScale": frame.mm_per_latitude,
                            "lonScale": frame.mm_per_longitude, "width": frame.width, "depth": frame.depth,
-                           "outline": outline(frame.width, frame.depth, shape)})
+                           "polygons": rings})
     command_json = json.dumps(args).replace("<", "\\u003c")
+    credit = ""
+    if boundary_credit:
+        name, url = boundary_credit
+        credit = f' Municipal boundary from <a href={quoteattr(url)}>{escape(name)}</a>.'
     html = f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{escape(title)} · Print preview</title>
@@ -137,28 +147,35 @@ li span{{width:1rem;height:1rem;background:var(--swatch);border:1px solid #242b2
 input{{width:min(100%,37rem);padding:.55rem;border:1px solid #777;border-radius:.2rem;font-size:1rem}}
 footer{{margin-top:1.2rem;font-size:.85rem}} a{{color:inherit}}
 </style></head><body><main>
-<h1>{escape(title)}</h1><p>{frame.width:g} × {frame.depth:g} × {height:.2f} mm · {frame.coverage_km:g} km across · North up</p>
+<h1>{escape(title)}</h1><p>{frame.width:.2f} × {frame.depth:.2f} × {height:.2f} mm · {frame.coverage_km:.2f} km across · North up</p>
 <p>Click the map to pick a home marker location. Copy the command into PowerShell.</p>
 <figure><img id="map" src={quoteattr(quote(image.name))} alt="Color-coded terrain print preview"><span id="pin" hidden></span></figure>
 <ul>{legend}</ul>
 <input id="command" aria-label="PowerShell command with home coordinates" readonly placeholder="Pick a point on the map" size="65">
 <footer>Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.
-Elevation from <a href="https://registry.opendata.aws/terrain-tiles/">Mapzen Terrain Tiles</a>.</footer>
+Elevation from <a href="https://registry.opendata.aws/terrain-tiles/">Mapzen Terrain Tiles</a>.{credit}</footer>
 <script>
 const geo = {geometry};
 const baseCommand = {command_json};
 const map = document.querySelector('#map');
 const pin = document.querySelector('#pin');
 const command = document.querySelector('#command');
+function insideRing(ring, x, y) {{
+  let contains = false;
+  for (let i = 0; i < ring.length - 1; i++) {{
+    const [ax, ay] = ring[i];
+    const [bx, by] = ring[i + 1];
+    if ((ay > y) !== (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay)) contains = !contains;
+  }}
+  return contains;
+}}
 map.addEventListener('click', (event) => {{
   const box = map.getBoundingClientRect();
   const u = (event.clientX - box.left) / box.width;
   const v = (event.clientY - box.top) / box.height;
   const x = u * geo.width, y = (1 - v) * geo.depth;
-  const inside = geo.outline.every(([ax, ay], i) => {{
-    const [bx, by] = geo.outline[(i + 1) % geo.outline.length];
-    return (bx - ax) * (y - ay) >= (by - ay) * (x - ax);
-  }});
+  const inside = geo.polygons.some(([outer, ...holes]) =>
+    insideRing(outer, x, y) && !holes.some(hole => insideRing(hole, x, y)));
   if (!inside) return;
   const lat = geo.lat + (y - geo.depth / 2) / geo.latScale;
   const lon = geo.lon + (x - geo.width / 2) / geo.lonScale;
