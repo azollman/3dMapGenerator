@@ -53,19 +53,23 @@ def parse_args(argv):
     parser.add_argument("--detail-mm", type=float, default=0.75, help="surface feature sampling interval (default 0.75)")
     parser.add_argument("--road-scale", type=float, default=1, help="multiply the printed width of all streets (default 1)")
     parser.add_argument("--no-buildings", dest="buildings", action="store_false", help="omit raised OpenStreetMap buildings")
-    parser.add_argument("--home", type=lambda v: pair(v, ","), metavar="LAT,LON", help="add a raised house at these coordinates")
-    parser.add_argument("--home-size-mm", type=float, default=7, help="height of the house silhouette on the map (default 7)")
+    parser.add_argument("--home", type=lambda v: pair(v, ","), metavar="LAT,LON", help="place the home marker at these coordinates")
+    parser.add_argument("--home-icon", choices=("house", "heart", "dot"), default="house", help="raised house, flush heart, or flush dot (default house)")
+    parser.add_argument("--home-size-mm", type=float, help="icon height or dot diameter (default 7 mm for house and heart, 0.8 mm for dot)")
     parser.add_argument("--land-color", type=color, default=DEFAULT_COLORS[0])
     parser.add_argument("--streets-color", type=color, default=DEFAULT_COLORS[STREETS])
     parser.add_argument("--water-color", type=color, default=DEFAULT_COLORS[WATER])
     parser.add_argument("--green-color", type=color, default=DEFAULT_COLORS[GREEN])
     parser.add_argument("--buildings-color", type=color, default=DEFAULT_COLORS[BUILDINGS])
-    parser.add_argument("--home-color", type=color, help="defaults to the streets color")
+    parser.add_argument("--home-color", type=color, help="defaults to the streets color for houses or deep red for inlays")
     parser.add_argument("--output", type=Path, metavar="FILE.3MF", help="model output path (a clickable preview is saved beside it)")
     parser.add_argument("--offline", action="store_true", help="use cached data without network requests")
     parser.add_argument("--cache-dir", type=Path, default=HERE / ".terrain-cache", help="cache directory for public map and elevation data")
     parser.add_argument("--osm-json", type=Path, help="local Overpass JSON file downloaded with 'out geom'")
     args = parser.parse_args(argv)
+    smallest_icon = 0.45 if args.home_icon == "dot" else 4
+    if args.home_size_mm is None:
+        args.home_size_mm = 0.8 if args.home_icon == "dot" else 7
     width, depth = args.size_mm
     latitude, longitude = args.center or SOUTH_ORANGE
     regular_crop = args.center is not None or args.coverage_km is not None
@@ -88,13 +92,13 @@ def parse_args(argv):
         (3 <= args.base_mm < args.max_height_mm <= 29.99, "Use a base of at least 3 mm and a total height of at most 29.99 mm."),
         (0.55 <= args.detail_mm <= 2, "--detail-mm must be between 0.55 and 2 mm."),
         (0.7 <= args.road_scale <= 2.5, "--road-scale must be between 0.7 and 2.5."),
-        (4 <= args.home_size_mm <= 18, "--home-size-mm must be between 4 and 18 mm."),
+        (smallest_icon <= args.home_size_mm <= 18, f"--home-size-mm must be between {smallest_icon:g} and 18 mm for this icon."),
         (args.output.suffix.lower() == ".3mf", "--output must end in .3mf."),
     )
     for condition, message in limits:
         if not condition:
             parser.error(message)
-    minimum = args.base_mm + SKIN_MM + (MARKER_RISE_MM if args.home else 0)
+    minimum = args.base_mm + SKIN_MM + (MARKER_RISE_MM if args.home and args.home_icon == "house" else 0)
     if not args.max_height_mm > minimum:
         parser.error(f"--max-height-mm must exceed {minimum:g} mm to fit the base and surface layers.")
     footprint = None
@@ -136,12 +140,15 @@ def picker_command(argv, output_name):
 
 
 def generate(args, frame, footprint, argv):
+    default_home_color = args.streets_color if args.home_icon == "house" else "#AD334D"
     colors = {0: args.land_color, STREETS: args.streets_color, WATER: args.water_color,
-              GREEN: args.green_color, BUILDINGS: args.buildings_color, HOME: args.home_color or args.streets_color}
+              GREEN: args.green_color, BUILDINGS: args.buildings_color, HOME: args.home_color or default_home_color}
     actual_outline = footprint if footprint is not None else Polygon(outline(frame.width, frame.depth, args.shape))
     home = None
     if args.home:
-        home = marker_polygon(frame.to_mm(*args.home), args.home_size_mm, actual_outline)
+        home = marker_polygon(frame.to_mm(*args.home), args.home_size_mm, actual_outline, args.home_icon)
+    inset = Polygon(home) if home and args.home_icon != "house" else None
+    raised_home = home if inset is None else None
 
     print(f"Preparing {args.title} ({frame.width:.2f} x {frame.depth:.2f} mm, {frame.coverage_km:.2f} km across).", flush=True)
     elements = load_osm(frame, args.cache_dir, args.offline, args.osm_json)
@@ -150,14 +157,15 @@ def generate(args, frame, footprint, argv):
         building_elements = elements if args.osm_json else load_osm(frame, args.cache_dir, args.offline, buildings=True)
         buildings = prepare_buildings(frame, building_elements, actual_outline, home, args.detail_mm)
         print(f"Found {len(buildings):,} printable building outlines in this crop.", flush=True)
-    mask, pixels_per_mm = category_raster(frame, elements, args.road_scale, home)
+    mask, pixels_per_mm = category_raster(frame, elements, args.road_scale, raised_home)
     print("Building terrain and color meshes...", flush=True)
-    points, cells, center = make_grid(frame.width, frame.depth, args.shape, args.detail_mm, mask, pixels_per_mm, footprint, buildings)
+    points, cells, center = make_grid(frame.width, frame.depth, args.shape, args.detail_mm,
+                                     mask, pixels_per_mm, footprint, buildings, inset)
     dem = elevations(frame, np.array(points), args.cache_dir, args.offline)
-    heights = height_levels(dem, args.base_mm, args.max_height_mm, bool(home), cells, buildings)
+    heights = height_levels(dem, args.base_mm, args.max_height_mm, bool(raised_home), cells, buildings)
     meshes, _ = make_meshes(points, cells, center)
     if args.home and HOME not in meshes:
-        raise ValueError("The selected resolution missed the house. Increase --home-size-mm or reduce --detail-mm.")
+        raise ValueError("The selected resolution missed the home marker. Increase --home-size-mm or reduce --detail-mm.")
     width, depth, height = dimensions(meshes, points, heights)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     boundary_credit = None

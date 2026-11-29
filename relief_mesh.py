@@ -51,11 +51,22 @@ def clip_cell(cell, bounds):
     return cell
 
 
-def marker_polygon(center, size, footprint):
+def marker_polygon(center, size, footprint, icon="house"):
     x, y = center
-    house = ((-.41, -.5), (.41, -.5), (.41, .04), (.54, .04),
-             (0, .5), (-.54, .04), (-.41, .04))
-    polygon = [(x + dx * size, y + dy * size) for dx, dy in house]
+    if icon == "dot":
+        radius = size / 2
+        angles = [i * pi / 16 for i in range(32)]
+        polygon = [(x + radius * cos(t), y + radius * sin(t)) for t in angles]
+    elif icon == "heart":
+        angles = [i * pi / 32 for i in range(64)]
+        curve = [(16 * sin(t) ** 3, 13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t)) for t in angles]
+        bottom, top = min(dy for _, dy in curve), max(dy for _, dy in curve)
+        scale = size / (top - bottom)
+        polygon = [(x + dx * scale, y + (dy - (top + bottom) / 2) * scale) for dx, dy in curve]
+    else:
+        house = ((-.41, -.5), (.41, -.5), (.41, .04), (.54, .04),
+                 (0, .5), (-.54, .04), (-.41, .04))
+        polygon = [(x + dx * size, y + dy * size) for dx, dy in house]
     if not footprint.contains_properly(Polygon(polygon)):
         raise ValueError("The home icon must fit entirely inside the footprint. Pick an interior point or reduce --home-size-mm.")
     return polygon
@@ -134,8 +145,8 @@ def municipal_cells(width, depth, pitch, footprint):
                     yield sample.x, sample.y, vertices
 
 
-def split_building_cells(cells, buildings):
-    tree = STRtree([building.footprint for building in buildings])
+def split_surface_cells(cells, patches):
+    tree = STRtree([footprint for _, footprint in patches])
     for x, y, corners in cells:
         cell = Polygon([mesh_point(point) for point in corners])
         indices = tree.query(cell)
@@ -144,13 +155,13 @@ def split_building_cells(cells, buildings):
             continue
         overlapping = []
         for index in indices:
-            footprint = buildings[index].footprint
+            category, footprint = patches[index]
             clipped = intersection(cell, footprint, grid_size=MESH_PRECISION_MM)
             if clipped.area == 0:
                 continue
             overlapping.append(footprint)
             for triangle in clipped_triangles(clipped):
-                yield x, y, triangle, BUILDINGS + int(index)
+                yield x, y, triangle, category
         if not overlapping:
             yield x, y, corners, None
             continue
@@ -160,14 +171,17 @@ def split_building_cells(cells, buildings):
             yield x, y, triangle, None
 
 
-def make_grid(width, depth, shape, pitch, raster, px_per_mm, footprint=None, buildings=()):
+def make_grid(width, depth, shape, pitch, raster, px_per_mm, footprint=None, buildings=(), inlay=None):
     """Use a three-way cell junction so any subset of colors can have a manifold boundary."""
     points, point_ids, cells = [], {}, []
+    patches = [(BUILDINGS + index, building.footprint) for index, building in enumerate(buildings)]
+    if inlay is not None:
+        patches.append((HOME, inlay))
 
     def point_id(point):
         point = mesh_point(point)
         if point not in point_ids:
-            if buildings:
+            if patches:
                 # Reuse shared intersections rounded one precision step apart.
                 x, y = point
                 for dx, dy in POINT_NEIGHBORS:
@@ -186,17 +200,17 @@ def make_grid(width, depth, shape, pitch, raster, px_per_mm, footprint=None, bui
     else:
         clipped_cells = municipal_cells(width, depth, pitch, footprint)
         bottom_center = None
-    cells_with_tags = split_building_cells(clipped_cells, buildings) if buildings else (
+    cells_with_tags = split_surface_cells(clipped_cells, patches) if patches else (
         (x, y, cell, None) for x, y, cell in clipped_cells
     )
-    for x, y, cell, building in cells_with_tags:
+    for x, y, cell, patch in cells_with_tags:
         ids = tuple(dict.fromkeys(point_id(point) for point in cell))
         if len(ids) < 3:
             continue
         px = min(raster.shape[1] - 1, max(0, round(x * px_per_mm)))
         py = min(raster.shape[0] - 1, max(0, round((depth - y) * px_per_mm)))
         category = int(raster[py, px])
-        cells.append((ids, category if building is None or category == HOME else building))
+        cells.append((ids, category if patch is None or category == HOME else patch))
     if not cells:
         raise ValueError("The footprint contains no printable area at this scale.")
     return points, cells, bottom_center
@@ -283,7 +297,7 @@ def make_meshes(points, cells, bottom_center):
     return meshes, counts
 
 
-def height_levels(elevations, base, max_height, has_home, cells=(), buildings=()):
+def height_levels(elevations, base, max_height, raised_home, cells=(), buildings=()):
     span = float(np.ptp(elevations))
     room = max_height - base - SKIN_MM
     roof_points = {}
@@ -291,7 +305,8 @@ def height_levels(elevations, base, max_height, has_home, cells=(), buildings=()
         if category >= BUILDINGS:
             roof_points.setdefault(category - BUILDINGS, set()).update(corners)
     roof_rises = {index: min(buildings[index].rise, room / 2) for index in roof_points}
-    reserved = max(MARKER_RISE_MM if has_home else 0, max(roof_rises.values(), default=0))
+    home_rise = MARKER_RISE_MM if raised_home else 0
+    reserved = max(home_rise, max(roof_rises.values(), default=0))
     # Reserve enough height for the material skin and the optional raised icon.
     surface = np.full_like(elevations, base)
     if span > 0:
@@ -301,4 +316,4 @@ def height_levels(elevations, base, max_height, has_home, cells=(), buildings=()
     for index, corners in roof_points.items():
         vertices = list(corners)
         roof[vertices] = np.maximum(roof[vertices], top[vertices].max() + roof_rises[index])
-    return np.stack((np.zeros_like(surface), surface, top, top + MARKER_RISE_MM, roof))
+    return np.stack((np.zeros_like(surface), surface, top, top + home_rise, roof))
