@@ -18,6 +18,7 @@ In **Bambu Studio**, select your H2D profile and import the `.3mf`. In **Prepare
 ## Adjust the design
 
 ```powershell
+python relief_map.py --size-mm 270x270 --detail-mm 0.75 --output output/south-orange-municipal-270mm.3mf
 python relief_map.py --shape rectangle --no-buildings
 python relief_map.py --shape ellipse --size-mm 200x200 --max-height-mm 20 --no-buildings --offline --output output/south-orange-round.3mf
 python relief_map.py --center=40.7440,-74.3240 --title 'Short Hills' --size-mm 240x180 --shape hexagon --coverage-km 4 --output output/short-hills.3mf
