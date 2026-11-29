@@ -12,11 +12,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from shapely.geometry import Polygon
 
-from map_data import GREEN, HOME, STREETS, WATER, atomic_write
+from map_data import BUILDINGS, GREEN, HOME, STREETS, WATER, atomic_write
+from relief_mesh import material, top_level
 
 
-PARTS = {0: "Land and base", STREETS: "Streets", WATER: "Water", GREEN: "Green spaces", HOME: "Home"}
-DEFAULT_COLORS = {0: "#EEDCC0", STREETS: "#48454C", WATER: "#337EAC", GREEN: "#50794E"}
+PARTS = {0: "Land and base", STREETS: "Streets", WATER: "Water", GREEN: "Green spaces", BUILDINGS: "Buildings", HOME: "Home"}
+DEFAULT_COLORS = {0: "#EEDCC0", STREETS: "#48454C", WATER: "#337EAC", GREEN: "#50794E", BUILDINGS: "#B78060"}
 OSM_CREDIT = "© OpenStreetMap contributors (https://www.openstreetmap.org/copyright)"
 ELEVATION_CREDIT = "Mapzen Terrain Tiles (https://registry.opendata.aws/terrain-tiles/)"
 
@@ -101,8 +102,8 @@ def write_preview(path, frame, points, cells, heights, colors):
     fill_label, fill_height = ImageDraw.Draw(labels), ImageDraw.Draw(terrain)
     for corners, category in cells:
         polygon = [(points[i][0] * scale, (frame.depth - points[i][1]) * scale) for i in corners]
-        fill_label.polygon(polygon, fill=category)
-        z = sum(heights[3 if category == HOME else 2, i] for i in corners) / len(corners)
+        fill_label.polygon(polygon, fill=material(category))
+        z = sum(heights[top_level(category), i] for i in corners) / len(corners)
         fill_height.polygon(polygon, fill=float(z))
 
     labels = np.asarray(labels)

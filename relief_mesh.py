@@ -4,16 +4,19 @@ from collections import Counter
 from math import cos, pi, sin, sqrt
 
 import numpy as np
-from shapely import constrained_delaunay_triangles, intersection, prepare, set_precision
+from shapely import constrained_delaunay_triangles, difference, intersection, prepare, set_precision, union_all
 from shapely.geometry import Polygon
+from shapely.strtree import STRtree
 
-from map_data import HOME
+from map_data import BUILDINGS, HOME
 
 
 HEX_CORNERS = ((2, 0), (1, 1), (-1, 1), (-2, 0), (-1, -1), (1, -1))
 SKIN_MM = 0.8
 MARKER_RISE_MM = 1.2
 MESH_PRECISION_MM = 0.000001
+POINT_NEIGHBORS = tuple((x * MESH_PRECISION_MM, y * MESH_PRECISION_MM)
+                        for x in (-1, 0, 1) for y in (-1, 0, 1) if x or y)
 
 
 def outline(width, depth, shape):
@@ -95,6 +98,24 @@ def mesh_point(point):
     return tuple(round(value, 6) for value in point)
 
 
+def polygon_parts(geometry):
+    if isinstance(geometry, Polygon):
+        if not geometry.is_empty:
+            yield geometry
+    elif hasattr(geometry, "geoms"):
+        for piece in geometry.geoms:
+            yield from polygon_parts(piece)
+
+
+def clipped_triangles(geometry):
+    for piece in polygon_parts(geometry):
+        for triangle in constrained_delaunay_triangles(piece).geoms:
+            vertices = list(triangle.exterior.coords)[:-1]
+            if cross(*vertices) < 0:
+                vertices.reverse()
+            yield vertices
+
+
 def municipal_cells(width, depth, pitch, footprint):
     # Snap both operands to the same precision so neighboring cells share
     # identical intersection vertices along their common edges.
@@ -107,25 +128,54 @@ def municipal_cells(width, depth, pitch, footprint):
             yield x, y, corners
         elif footprint.intersects(hexagon):
             clipped = intersection(footprint, hexagon, grid_size=MESH_PRECISION_MM)
-            pieces = clipped.geoms if hasattr(clipped, "geoms") else (clipped,)
-            for piece in pieces:
-                if not isinstance(piece, Polygon) or piece.is_empty:
-                    continue
+            for piece in polygon_parts(clipped):
                 sample = piece.representative_point()
-                for triangle in constrained_delaunay_triangles(piece).geoms:
-                    vertices = list(triangle.exterior.coords)[:-1]
-                    if cross(*vertices) < 0:
-                        vertices.reverse()
+                for vertices in clipped_triangles(piece):
                     yield sample.x, sample.y, vertices
 
 
-def make_grid(width, depth, shape, pitch, raster, px_per_mm, footprint=None):
+def split_building_cells(cells, buildings):
+    tree = STRtree([building.footprint for building in buildings])
+    for x, y, corners in cells:
+        cell = Polygon([mesh_point(point) for point in corners])
+        indices = tree.query(cell)
+        if not len(indices) or cell.area == 0:
+            yield x, y, corners, None
+            continue
+        overlapping = []
+        for index in indices:
+            footprint = buildings[index].footprint
+            clipped = intersection(cell, footprint, grid_size=MESH_PRECISION_MM)
+            if clipped.area == 0:
+                continue
+            overlapping.append(footprint)
+            for triangle in clipped_triangles(clipped):
+                yield x, y, triangle, BUILDINGS + int(index)
+        if not overlapping:
+            yield x, y, corners, None
+            continue
+        occupied = overlapping[0] if len(overlapping) == 1 else union_all(overlapping, grid_size=MESH_PRECISION_MM)
+        remainder = difference(cell, occupied, grid_size=MESH_PRECISION_MM)
+        for triangle in clipped_triangles(remainder):
+            yield x, y, triangle, None
+
+
+def make_grid(width, depth, shape, pitch, raster, px_per_mm, footprint=None, buildings=()):
     """Use a three-way cell junction so any subset of colors can have a manifold boundary."""
     points, point_ids, cells = [], {}, []
 
     def point_id(point):
         point = mesh_point(point)
         if point not in point_ids:
+            if buildings:
+                # Reuse shared intersections rounded one precision step apart.
+                x, y = point
+                for dx, dy in POINT_NEIGHBORS:
+                    neighbor = (round(x + dx, 6), round(y + dy, 6))
+                    previous = point_ids.get(neighbor)
+                    if previous is not None and points[previous] == neighbor:
+                        point_ids[point] = previous
+                        return previous
             point_ids[point] = len(points)
             points.append(point)
         return point_ids[point]
@@ -136,13 +186,17 @@ def make_grid(width, depth, shape, pitch, raster, px_per_mm, footprint=None):
     else:
         clipped_cells = municipal_cells(width, depth, pitch, footprint)
         bottom_center = None
-    for x, y, cell in clipped_cells:
+    cells_with_tags = split_building_cells(clipped_cells, buildings) if buildings else (
+        (x, y, cell, None) for x, y, cell in clipped_cells
+    )
+    for x, y, cell, building in cells_with_tags:
         ids = tuple(dict.fromkeys(point_id(point) for point in cell))
         if len(ids) < 3:
             continue
         px = min(raster.shape[1] - 1, max(0, round(x * px_per_mm)))
         py = min(raster.shape[0] - 1, max(0, round((depth - y) * px_per_mm)))
-        cells.append((ids, int(raster[py, px])))
+        category = int(raster[py, px])
+        cells.append((ids, category if building is None or category == HOME else building))
     if not cells:
         raise ValueError("The footprint contains no printable area at this scale.")
     return points, cells, bottom_center
@@ -173,8 +227,18 @@ class Mesh:
         self.triangles.extend(((a, b, c), (a, c, d)))
 
 
+def material(category):
+    return min(category, BUILDINGS)
+
+
+def top_level(category):
+    if category >= BUILDINGS:
+        return 4
+    return 3 if category == HOME else 2
+
+
 def make_meshes(points, cells, bottom_center):
-    counts = Counter(category for _, category in cells)
+    counts = Counter(material(category) for _, category in cells)
     meshes = {category: Mesh() for category in sorted({0, *counts})}
     base = meshes[0]
     unmatched = {}
@@ -183,9 +247,10 @@ def make_meshes(points, cells, bottom_center):
         if category == 0:
             base.wall(a, b, 1, 2)
         else:
-            meshes[category].wall(a, b, 1, 3 if category == HOME else 2)
+            meshes[category].wall(a, b, 1, top_level(category))
 
-    for corners, category in cells:
+    for corners, cell_category in cells:
+        category = material(cell_category)
         # Clipped cells can have collinear vertices. Rotate the fan so every
         # boundary segment still belongs to a nondegenerate triangle.
         for i, point in enumerate(corners):
@@ -200,7 +265,7 @@ def make_meshes(points, cells, bottom_center):
             base.cap(0, rotated, reverse=True)
         if category:
             meshes[category].cap(1, rotated, reverse=True)
-            meshes[category].cap(3 if category == HOME else 2, rotated)
+            meshes[category].cap(top_level(category), rotated)
 
         for a, b in edges(corners):
             previous = unmatched.pop((b, a), None)
@@ -218,11 +283,22 @@ def make_meshes(points, cells, bottom_center):
     return meshes, counts
 
 
-def height_levels(elevations, base, max_height, has_home):
+def height_levels(elevations, base, max_height, has_home, cells=(), buildings=()):
     span = float(np.ptp(elevations))
-    budget = max_height - base - SKIN_MM - (MARKER_RISE_MM if has_home else 0)
+    room = max_height - base - SKIN_MM
+    roof_points = {}
+    for corners, category in cells:
+        if category >= BUILDINGS:
+            roof_points.setdefault(category - BUILDINGS, set()).update(corners)
+    roof_rises = {index: min(buildings[index].rise, room / 2) for index in roof_points}
+    reserved = max(MARKER_RISE_MM if has_home else 0, max(roof_rises.values(), default=0))
     # Reserve enough height for the material skin and the optional raised icon.
     surface = np.full_like(elevations, base)
     if span > 0:
-        surface += (elevations - elevations.min()) * (budget / span)
-    return np.stack((np.zeros_like(surface), surface, surface + SKIN_MM, surface + SKIN_MM + MARKER_RISE_MM))
+        surface += (elevations - elevations.min()) * ((room - reserved) / span)
+    top = surface + SKIN_MM
+    roof = top.copy()
+    for index, corners in roof_points.items():
+        vertices = list(corners)
+        roof[vertices] = np.maximum(roof[vertices], top[vertices].max() + roof_rises[index])
+    return np.stack((np.zeros_like(surface), surface, top, top + MARKER_RISE_MM, roof))

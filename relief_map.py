@@ -10,7 +10,8 @@ import numpy as np
 from shapely.errors import ShapelyError
 from shapely.geometry import Polygon
 
-from map_data import GREEN, HOME, MERCATOR_LIMIT, STREETS, WATER, Frame, category_raster, elevations, load_osm
+from buildings import prepare_buildings
+from map_data import BUILDINGS, GREEN, HOME, MERCATOR_LIMIT, STREETS, WATER, Frame, category_raster, elevations, load_osm
 from municipal import NJ_BOUNDARY_NAME, NJ_BOUNDARY_SOURCE, fit_boundary, read_boundary
 from relief_export import DEFAULT_COLORS, PARTS, dimensions, write_3mf, write_picker, write_preview
 from relief_mesh import MARKER_RISE_MM, SKIN_MM, height_levels, make_grid, make_meshes, marker_polygon, outline
@@ -51,12 +52,14 @@ def parse_args(argv):
     parser.add_argument("--max-height-mm", type=float, default=24, help="total height limit including the base and marker (default 24)")
     parser.add_argument("--detail-mm", type=float, default=0.75, help="surface feature sampling interval (default 0.75)")
     parser.add_argument("--road-scale", type=float, default=1, help="multiply the printed width of all streets (default 1)")
+    parser.add_argument("--no-buildings", dest="buildings", action="store_false", help="omit raised OpenStreetMap buildings")
     parser.add_argument("--home", type=lambda v: pair(v, ","), metavar="LAT,LON", help="add a raised house at these coordinates")
     parser.add_argument("--home-size-mm", type=float, default=7, help="height of the house silhouette on the map (default 7)")
     parser.add_argument("--land-color", type=color, default=DEFAULT_COLORS[0])
     parser.add_argument("--streets-color", type=color, default=DEFAULT_COLORS[STREETS])
     parser.add_argument("--water-color", type=color, default=DEFAULT_COLORS[WATER])
     parser.add_argument("--green-color", type=color, default=DEFAULT_COLORS[GREEN])
+    parser.add_argument("--buildings-color", type=color, default=DEFAULT_COLORS[BUILDINGS])
     parser.add_argument("--home-color", type=color, help="defaults to the streets color")
     parser.add_argument("--output", type=Path, metavar="FILE.3MF", help="model output path (a clickable preview is saved beside it)")
     parser.add_argument("--offline", action="store_true", help="use cached data without network requests")
@@ -134,7 +137,7 @@ def picker_command(argv, output_name):
 
 def generate(args, frame, footprint, argv):
     colors = {0: args.land_color, STREETS: args.streets_color, WATER: args.water_color,
-              GREEN: args.green_color, HOME: args.home_color or args.streets_color}
+              GREEN: args.green_color, BUILDINGS: args.buildings_color, HOME: args.home_color or args.streets_color}
     actual_outline = footprint if footprint is not None else Polygon(outline(frame.width, frame.depth, args.shape))
     home = None
     if args.home:
@@ -142,11 +145,16 @@ def generate(args, frame, footprint, argv):
 
     print(f"Preparing {args.title} ({frame.width:.2f} x {frame.depth:.2f} mm, {frame.coverage_km:.2f} km across).", flush=True)
     elements = load_osm(frame, args.cache_dir, args.offline, args.osm_json)
+    buildings = []
+    if args.buildings:
+        building_elements = elements if args.osm_json else load_osm(frame, args.cache_dir, args.offline, buildings=True)
+        buildings = prepare_buildings(frame, building_elements, actual_outline, home, args.detail_mm)
+        print(f"Found {len(buildings):,} printable building outlines in this crop.", flush=True)
     mask, pixels_per_mm = category_raster(frame, elements, args.road_scale, home)
     print("Building terrain and color meshes...", flush=True)
-    points, cells, center = make_grid(frame.width, frame.depth, args.shape, args.detail_mm, mask, pixels_per_mm, footprint)
+    points, cells, center = make_grid(frame.width, frame.depth, args.shape, args.detail_mm, mask, pixels_per_mm, footprint, buildings)
     dem = elevations(frame, np.array(points), args.cache_dir, args.offline)
-    heights = height_levels(dem, args.base_mm, args.max_height_mm, bool(home))
+    heights = height_levels(dem, args.base_mm, args.max_height_mm, bool(home), cells, buildings)
     meshes, _ = make_meshes(points, cells, center)
     if args.home and HOME not in meshes:
         raise ValueError("The selected resolution missed the house. Increase --home-size-mm or reduce --detail-mm.")

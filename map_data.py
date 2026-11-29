@@ -35,7 +35,7 @@ GREEN_FILTERS = {
     "landuse": {"forest", "grass", "meadow", "recreation_ground", "village_green", "orchard"},
     "natural": {"wood", "grassland", "heath", "scrub"},
 }
-WATER, STREETS, GREEN, HOME = 1, 2, 3, 4
+WATER, STREETS, GREEN, HOME, BUILDINGS = 1, 2, 3, 4, 5
 
 
 @dataclass(frozen=True)
@@ -99,8 +99,10 @@ def atomic_write(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def overpass_query(bounds):
+def overpass_query(bounds, buildings=False):
     box = ",".join(f"{v:.6f}" for v in bounds)
+    if buildings:
+        return f"[out:json][timeout:25][bbox:{box}];(way[building];rel[type=multipolygon][building];);out geom;"
     return (f"[out:json][timeout:20][bbox:{box}];(way[highway];way[waterway];way[natural];"
             "way[landuse];way[leisure];rel[natural=water];rel[waterway=riverbank];rel[leisure];rel[landuse];);out geom;")
 
@@ -112,26 +114,58 @@ def osm_elements(content):
     return data["elements"]
 
 
-def load_osm(frame, cache, offline=False, source=None):
+def load_osm(frame, cache, offline=False, source=None, *, buildings=False):
     if source is not None:
         return osm_elements(source.read_bytes())
     padding = max(300 / frame.meters_per_mm, max(frame.width, frame.depth) * 0.08)
-    query = overpass_query(frame.bounds(padding))
+    bounds = frame.bounds(padding)
+    query = overpass_query(bounds, buildings)
     key = sha256(query.encode()).hexdigest()[:20]
     path = cache / "osm" / f"{key}.json"
     if path.exists():
         return osm_elements(path.read_bytes())
+    layer = "building footprints" if buildings else "streets, water and green spaces"
     if offline:
-        raise ValueError("OSM data for this crop is missing from the cache. Run online or use --osm-json.")
+        remedy = "Run online, use --osm-json, or pass --no-buildings." if buildings else "Run online or use --osm-json."
+        raise ValueError(f"OSM {layer} for this crop are missing from the cache. {remedy}")
 
+    areas = list(building_query_areas(frame, bounds)) if buildings else [bounds]
+    if len(areas) == 1:
+        content, elements = fetch_overpass(query, layer)
+    else:
+        unique = {}
+        for area in areas:
+            _, found = fetch_overpass(overpass_query(area, buildings=True), layer)
+            unique.update(((element["type"], element["id"]), element) for element in found)
+        elements = list(unique.values())
+        content = json.dumps({"elements": elements}, separators=(",", ":")).encode()
+    atomic_write(path, content)
+    return elements
+
+
+def building_query_areas(frame, bounds):
+    south, west, north, east = bounds
+    width_km = (east - west) * frame.mm_per_longitude * frame.meters_per_mm / 1000
+    depth_km = (north - south) * frame.mm_per_latitude * frame.meters_per_mm / 1000
+    if width_km * depth_km <= 18:
+        yield bounds
+    elif width_km >= depth_km:
+        middle = (east + west) / 2
+        yield from building_query_areas(frame, (south, west, north, middle))
+        yield from building_query_areas(frame, (south, middle, north, east))
+    else:
+        middle = (north + south) / 2
+        yield from building_query_areas(frame, (south, west, middle, east))
+        yield from building_query_areas(frame, (middle, west, north, east))
+
+
+def fetch_overpass(query, layer):
     errors = []
     for endpoint in OVERPASS:
-        print(f"Fetching streets, water and green spaces from {endpoint.split('/')[2]}...", file=sys.stderr)
+        print(f"Fetching {layer} from {endpoint.split('/')[2]}...", file=sys.stderr)
         try:
             content = download(f"{endpoint}?{urlencode({'data': query})}", timeout=45)
-            elements = osm_elements(content)
-            atomic_write(path, content)
-            return elements
+            return content, osm_elements(content)
         except (OSError, ValueError) as error:
             errors.append(f"{endpoint.split('/')[2]}: {error}")
     raise ValueError("All OpenStreetMap requests failed. " + " | ".join(errors))

@@ -1,6 +1,6 @@
 # Relief Map Generator
 
-Make a multicolor terrain relief from OpenStreetMap features and Mapzen elevation tiles. The default model follows the municipal outline of South Orange, New Jersey. It measures about **220 × 160 × 24 mm** with a **4 mm minimum solid base**.
+Make a multicolor terrain relief from OpenStreetMap features and Mapzen elevation tiles. The default model follows the municipal outline of South Orange, New Jersey. It measures about **220 × 160 mm**, with a **24 mm total height limit** and a **4 mm minimum solid base**.
 
 ## Generate a model
 
@@ -13,13 +13,13 @@ python relief_map.py
 
 The model goes to `output/south-orange-municipal.3mf`. The accompanying `south-orange-municipal.preview.html` shows the outline and color regions. Open it locally, click where you want the raised house, then run the command displayed below the map. You can also supply coordinates directly with `--home=LAT,LON`. The house uses the streets color by default and is a separately assignable part. Marker coordinates are used locally. The data providers receive the map crop or tile coordinates.
 
-In **Bambu Studio**, select your H2D profile and import the `.3mf`. In **Prepare → Objects**, expand the assembly and assign filaments to **Land and base**, **Streets**, **Water**, **Green spaces**, and **Home** when included. Assign Home to the Streets filament if you are using four colors. Keep the assembly together so it stays aligned. Check the sliced preview for small features, and leave room for any brim or prime tower when choosing the footprint.
+In **Bambu Studio**, select your H2D profile and import the `.3mf`. In **Prepare → Objects**, expand the assembly and assign filaments to **Land and base**, **Streets**, **Water**, **Green spaces**, **Buildings**, and **Home** when present. For a four-color print, assign Buildings to the Land and base filament and Home to the Streets filament. Keep the assembly together so it stays aligned. Check the sliced preview for small features, and leave room for any brim or prime tower when choosing the footprint.
 
 ## Adjust the design
 
 ```powershell
-python relief_map.py --shape rectangle
-python relief_map.py --shape ellipse --size-mm 200x200 --max-height-mm 20 --offline --output output/south-orange-round.3mf
+python relief_map.py --shape rectangle --no-buildings
+python relief_map.py --shape ellipse --size-mm 200x200 --max-height-mm 20 --no-buildings --offline --output output/south-orange-round.3mf
 python relief_map.py --center=40.7440,-74.3240 --title 'Short Hills' --size-mm 240x180 --shape hexagon --coverage-km 4 --output output/short-hills.3mf
 ```
 
@@ -31,11 +31,14 @@ python relief_map.py --center=40.7440,-74.3240 --title 'Short Hills' --size-mm 2
 | `--center` and `--coverage-km` | Set the center and geographic width for a regular crop. The physical aspect ratio determines geographic depth. |
 | `--base-mm` and `--max-height-mm` | Set the minimum solid base and the total height ceiling, including the marker. Elevation is scaled to the available relief. |
 | `--detail-mm` and `--road-scale` | Adjust the surface sampling interval and the width of streets rendered in the print. |
-| `--land-color`, `--streets-color`, `--water-color`, `--green-color`, `--home-color` | Set preview and 3MF display colors. Use quoted hex colors such as `'#337EAC'`. Assign the actual filament slots in the slicer. |
+| `--no-buildings` | Omit the raised Buildings part. |
+| `--land-color`, `--streets-color`, `--water-color`, `--green-color`, `--buildings-color`, `--home-color` | Set preview and 3MF display colors. Use quoted hex colors such as `'#337EAC'`. Assign the actual filament slots in the slicer. |
 | `--home-size-mm` | Set the size of the house silhouette. The default is 7 mm high as viewed from above. |
 
-The first run for a crop downloads public geographic data. Rerun with `--offline` after caching a crop. If a public Overpass server is unavailable, `--osm-json` accepts a local Overpass JSON export made with `out geom`. Run `python relief_map.py --help` for all options.
+The first run for a crop downloads public geographic data. Rerun with `--offline` after caching a crop. If a public Overpass server is unavailable, `--osm-json` accepts a local Overpass JSON export made with `out geom`. Include building ways and building multipolygons in that export to generate roofs. Run `python relief_map.py --help` for all options.
 
-The generator uses mapped streets, inland water, parks, forests, and other tagged green spaces. Coverage depends on the source data. Colors are modeled as 0.8 mm deep surface volumes with a continuous terrain base underneath. Street widths are adjusted for printing.
+The generator uses mapped streets, inland water, parks, forests, and other tagged green spaces. Coverage depends on the source data. Street, water, and green-space colors are modeled as 0.8 mm deep surface volumes with a continuous terrain base underneath. Street widths are adjusted for printing.
+
+Buildings use [OpenStreetMap footprints](https://wiki.openstreetmap.org/wiki/Simple_3D_buildings) and flat roofs. The exporter uses mapped heights or floor counts where available and estimates the remaining heights. It omits footprints below the print detail threshold and leaves room for the home marker. Building heights count toward the total height limit.
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Elevation comes from [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), with [source attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). The South Orange boundary comes from the [New Jersey Office of GIS](https://www.nj.gov/njgin/edata/boundaries/).
