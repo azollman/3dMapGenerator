@@ -1,0 +1,179 @@
+"""Build registered, watertight material meshes from a hexagonal sampling grid."""
+
+from collections import Counter
+from math import cos, pi, sin, sqrt
+
+import numpy as np
+
+from map_data import HOME
+
+
+HEX_CORNERS = ((2, 0), (1, 1), (-1, 1), (-2, 0), (-1, -1), (1, -1))
+SKIN_MM = 0.8
+MARKER_RISE_MM = 1.2
+
+
+def outline(width, depth, shape):
+    if shape == "rectangle":
+        return [(0, 0), (width, 0), (width, depth), (0, depth)]
+    if shape == "hexagon":
+        return [(width * x, depth * y) for x, y in ((1, .5), (.75, 1), (.25, 1), (0, .5), (.25, 0), (.75, 0))]
+    return [((1 + cos(i * pi / 48)) * width / 2, (1 + sin(i * pi / 48)) * depth / 2) for i in range(96)]
+
+
+def edges(polygon):
+    return zip(polygon, (*polygon[1:], polygon[0]))
+
+
+def cross(a, b, point):
+    return (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+
+
+def clip_cell(cell, bounds):
+    for a, b in bounds:
+        clipped = []
+        for start, end in edges(cell):
+            start_side, end_side = cross(a, b, start), cross(a, b, end)
+            if (start_side < 0) != (end_side < 0):
+                fraction = start_side / (start_side - end_side)
+                clipped.append(tuple(s + fraction * (e - s) for s, e in zip(start, end)))
+            if end_side >= 0:
+                clipped.append(end)
+        if len(clipped) < 3:
+            return []
+        cell = clipped
+    return cell
+
+
+def marker_polygon(center, size, bounds):
+    x, y = center
+    house = ((-.41, -.5), (.41, -.5), (.41, .04), (.54, .04),
+             (0, .5), (-.54, .04), (-.41, .04))
+    polygon = [(x + dx * size, y + dy * size) for dx, dy in house]
+    if any(cross(a, b, point) <= 0 for a, b in bounds for point in polygon):
+        raise ValueError("The home icon would cross the footprint edge. Shift the map or reduce --home-size-mm.")
+    return polygon
+
+
+def make_grid(width, depth, shape, pitch, raster, px_per_mm):
+    """Use a three-way cell junction so any subset of colors can have a manifold boundary."""
+    bounds = list(edges(outline(width, depth, shape)))
+    step_x, step_y = pitch / (2 * sqrt(3)), pitch / 2
+    points, point_ids, cells = [], {}, []
+    number_cols = int(width / (step_x * 3)) + 2
+    number_rows = int(depth / pitch) + 2
+    safe_radius = cos(pi / 96) - 2 * pitch / min(width, depth)
+
+    def point_id(point):
+        point = tuple(round(v, 6) for v in point)
+        if point not in point_ids:
+            point_ids[point] = len(points)
+            points.append(point)
+        return point_ids[point]
+
+    for col in range(-1, number_cols):
+        cx = 3 * col
+        x = cx * step_x
+        for row in range(-1, number_rows):
+            cy = 2 * row + col % 2
+            y = cy * step_y
+            cell = [((cx + dx) * step_x, (cy + dy) * step_y) for dx, dy in HEX_CORNERS]
+            if shape == "ellipse":
+                radius = ((2 * x / width - 1) ** 2 + (2 * y / depth - 1) ** 2) ** .5
+                if radius > 1 + 2 * pitch / min(width, depth):
+                    continue
+                inside = radius < safe_radius
+            elif shape == "rectangle":
+                inside = 2 * step_x <= x <= width - 2 * step_x and step_y <= y <= depth - step_y
+            else:
+                inside = all(cross(a, b, point) >= 0 for a, b in bounds for point in cell)
+            if not inside:
+                cell = clip_cell(cell, bounds)
+                if not cell:
+                    continue
+                x = sum(point[0] for point in cell) / len(cell)
+                y = sum(point[1] for point in cell) / len(cell)
+            ids = tuple(dict.fromkeys(point_id(point) for point in cell))
+            if len(ids) < 3:
+                continue
+            px = min(raster.shape[1] - 1, max(0, round(x * px_per_mm)))
+            py = min(raster.shape[0] - 1, max(0, round((depth - y) * px_per_mm)))
+            cells.append((ids, int(raster[py, px])))
+    return points, cells, point_id((width / 2, depth / 2))
+
+
+class Mesh:
+    def __init__(self):
+        self.vertices = []
+        self.triangles = []
+        self._ids = {}
+
+    def vertex(self, level, point):
+        key = level, point
+        if key not in self._ids:
+            self._ids[key] = len(self.vertices)
+            self.vertices.append(key)
+        return self._ids[key]
+
+    def cap(self, level, corners, reverse=False):
+        ring = [self.vertex(level, point) for point in corners]
+        for i in range(1, len(ring) - 1):
+            a, b, c = ring[0], ring[i], ring[i + 1]
+            self.triangles.append((a, c, b) if reverse else (a, b, c))
+
+    def wall(self, start, end, low, high):
+        a, b = self.vertex(low, start), self.vertex(low, end)
+        c, d = self.vertex(high, end), self.vertex(high, start)
+        self.triangles.extend(((a, b, c), (a, c, d)))
+
+
+def make_meshes(points, cells, center):
+    counts = Counter(category for _, category in cells)
+    meshes = {category: Mesh() for category in sorted({0, *counts})}
+    base = meshes[0]
+    unmatched = {}
+
+    def land_step(a, b, category):
+        if category == 0:
+            base.wall(a, b, 1, 2)
+        else:
+            meshes[category].wall(a, b, 1, 3 if category == HOME else 2)
+
+    for corners, category in cells:
+        # Clipped cells can have collinear vertices. Rotate the fan so every
+        # boundary segment still belongs to a nondegenerate triangle.
+        for i, point in enumerate(corners):
+            rotated = corners[i:] + corners[:i]
+            if all(cross(points[point], points[a], points[b]) > 0 for a, b in zip(rotated[1:], rotated[2:])):
+                break
+        else:
+            raise ValueError("A footprint cell is too small to triangulate. Try a different --detail-mm.")
+
+        base.cap(1 if category else 2, rotated)
+        if category:
+            meshes[category].cap(1, rotated, reverse=True)
+            meshes[category].cap(3 if category == HOME else 2, rotated)
+
+        for a, b in edges(corners):
+            previous = unmatched.pop((b, a), None)
+            if previous is None:
+                unmatched[(a, b)] = category
+            elif previous != category:
+                land_step(a, b, category)
+                land_step(b, a, previous)
+
+    for (a, b), category in unmatched.items():
+        base.cap(0, (center, b, a))
+        base.wall(a, b, 0, 1)
+        land_step(a, b, category)
+    return meshes, counts
+
+
+def height_levels(elevations, base, max_height, has_home):
+    span = float(np.ptp(elevations))
+    budget = max_height - base - SKIN_MM - (MARKER_RISE_MM if has_home else 0)
+    # Reserve enough height for the material skin and the optional raised icon.
+    surface = np.full_like(elevations, base)
+    if span > 0:
+        surface += (elevations - elevations.min()) * (budget / span)
+    return np.stack((np.zeros_like(surface), surface, surface + SKIN_MM, surface + SKIN_MM + MARKER_RISE_MM))
