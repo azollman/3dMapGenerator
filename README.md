@@ -4,6 +4,16 @@ Make a multicolor terrain relief from OpenStreetMap features and Mapzen elevatio
 
 Inspired for Hanukkah by [Hannah](https://www.southorange.org/1056/Councilwoman-Hannah-Zollman)'s love for her community.
 
+## Quick start by municipality
+
+After installing the Python dependencies below, run `python start_map.py`. Enter a municipality with its state or country and choose a match if prompted. Enter a home street address or press Enter to skip it. The starter finds the OpenStreetMap boundary and runs the exporter to write a 3MF and preview under `output/`.
+
+```powershell
+python start_map.py 'Madison, New Jersey' --size-mm 270x270 --no-buildings
+```
+
+The address prompt and `--address` send the address to Photon. For U.S. addresses with no OpenStreetMap match, the U.S. Census Geocoder can supply an approximate street location. The starter adds a 1 mm inlaid dot and keeps the address and marker coordinates out of its lookup cache. Git ignores the default output directory. If address coverage is missing, run the starter with the address blank and use the local preview picker. [Photon API documentation](https://github.com/komoot/photon/blob/master/docs/api-v1.md) · [U.S. Census Geocoder](https://www.census.gov/data/developers/data-sets/Geocoding-services.html)
+
 ## Generate a model
 
 From this directory in PowerShell, with Python 3.11 or later:
