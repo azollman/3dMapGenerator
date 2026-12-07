@@ -1,6 +1,10 @@
 # Relief Map Generator
 
-Make a multicolor terrain relief from OpenStreetMap features and Mapzen elevation tiles. The default model follows the municipal outline of South Orange, New Jersey. It measures about **220 × 160 mm**, with a **24 mm total height limit** and a **4 mm minimum solid base**.
+Make a multicolor terrain relief from OpenStreetMap features and Mapzen elevation tiles. The South Orange model shown here follows the municipal outline and measures **270 × 195.97 × 23.10 mm**, with a **4 mm minimum base**.
+
+| Theory | Reality |
+| --- | --- |
+| ![Rendered South Orange terrain map](docs/images/south-orange-render.png) | ![Finished South Orange map on the printer bed](docs/images/south-orange-print.png) |
 
 Inspired for Hanukkah by [Hannah](https://www.southorange.org/1056/Councilwoman-Hannah-Zollman)'s love for her community.
 
